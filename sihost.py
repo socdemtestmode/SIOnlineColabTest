@@ -1,166 +1,136 @@
 
 import requests
+import json
 import logging
-import random
 import time
 import threading
 from signalrcore.hub_connection_builder import HubConnectionBuilder
-from urllib.parse import urlparse
 
+# --- Configuration ---
 SERVER_DISCOVERY_URI = "https://vladimirkhil.com/api/si/servers"
-# I'll use a known good random package endpoint from your previous info
-PACKAGE_URI_ENDPOINT = "https://vladimirkhil.com/sistorage/api/v1/packages/random"
-USER_NAME = "Jules"
+USER_NAME = "JulesTheNegotiator"
 
+# --- Global State ---
 game_id = None
-game_created = threading.Event()
+game_created_event = threading.Event()
+game_started_event = threading.Event()
 
-def get_server_info(server_discovery_uri):
-    """Discovers the game server's URI."""
+def configure_logging():
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+def get_server_info():
     try:
-        response = requests.get(f"{server_discovery_uri}?r={random.random()}")
+        response = requests.get(f"{SERVER_DISCOVERY_URI}?r={time.time()}", timeout=15)
         response.raise_for_status()
-        servers = response.json()
-        if not servers:
-            raise ValueError("No servers found")
-        # Assuming the first server is the correct one as per the original script
-        return servers[0]
-    except (requests.exceptions.RequestException, ValueError) as e:
+        server_info = response.json()[0]
+        logging.info(f"Discovered Server: {server_info['uri']}")
+        return server_info
+    except Exception as e:
         logging.error(f"Could not get server info: {e}")
         return None
 
-def get_random_package_uri():
-    """Fetches a random package URI from the SIStorage server."""
+def manual_negotiate(session, hub_url):
+    """Performs SignalR negotiation manually to get a connectionId."""
+    negotiate_url = hub_url.replace("wss://", "https://").replace("ws://", "http://") + "/negotiate"
     try:
-        response = requests.post(PACKAGE_URI_ENDPOINT, json={}, timeout=20)
+        logging.info(f"Manually negotiating with {negotiate_url}...")
+        response = session.post(negotiate_url, timeout=15)
         response.raise_for_status()
-        package_data = response.json()
-        uri = package_data.get("directContentUri")
-        if uri:
-            logging.info(f"Successfully fetched random package URI: {uri}")
-            return uri
-        else:
-            logging.error(f"Random package response is missing 'directContentUri': {package_data}")
-            return None
-    except requests.exceptions.RequestException as e:
-        logging.error(f"API request for random package failed: {e}")
+        data = response.json()
+        conn_id = data.get("connectionId")
+        if not conn_id:
+            raise ValueError("Negotiation response did not contain a connectionId.")
+        logging.info(f"Negotiation successful. Connection ID: {conn_id}")
+        return conn_id
+    except Exception as e:
+        logging.error(f"Manual negotiation failed: {e}")
         return None
 
-def on_game_created(payload):
-    """Callback for the GameCreated event."""
-    global game_id
-    logging.info(f"EVENT 'GameCreated': {payload}")
-    # The payload is a list containing a dictionary
-    game_id = payload[0]['gameID']
-    game_created.set()
+def create_game_and_get_id(server_uri):
+    """Connects to 'sionline' hub via manual negotiation to create a game."""
+    session = requests.Session()
+    sionline_url_base = f"{server_uri.replace('https', 'wss')}/sionline"
 
-def on_receive(payload):
-    """Callback for receiving all in-game messages."""
-    logging.info(f"IN-GAME MESSAGE: {payload}")
+    connection_id = manual_negotiate(session, sionline_url_base)
+    if not connection_id: return None
 
-def create_game(server_uri, package_uri, user_name):
-    """Connects to the sionline hub and creates a new game."""
-    parsed_uri = urlparse(server_uri)
-    sionline_url = f"wss://{parsed_uri.netloc}{parsed_uri.path}/sionline"
-
-    logging.info(f"Connecting to SIOnline hub at {sionline_url}")
-
+    connection_url = f"{sionline_url_base}?id={connection_id}"
     connection = HubConnectionBuilder()\
-        .with_url(sionline_url)\
-        .with_automatic_reconnect({
-            "type": "interval", "keep_alive_interval": 10,
-            "intervals": [1, 3, 5, 10]
-        })\
+        .with_url(connection_url, options={"skip_negotiation": True})\
         .build()
 
-    connection.on("GameCreated", on_game_created)
-    connection.on_error(lambda data: logging.error(f"SIONLINE Connection error: {data}"))
+    connection.on("GameCreated", lambda p: (
+        logging.info(f"EVENT 'GameCreated': {p}"),
+        globals().update(game_id=p[0]['gameID']),
+        game_created_event.set()
+    ))
+    connection.on_error(lambda data: logging.error(f"SIONLINE Error: {data.error if hasattr(data, 'error') else data}"))
 
     try:
         connection.start()
-        logging.info("Connection to sionline hub started. Creating game...")
+        time.sleep(2)
+        logging.info("SIONLINE hub connected. Sending 'CreateAndJoinGameNew'...")
+        game_settings = { "networkGameName": f"{USER_NAME}'s Game", "humanPlayerName": USER_NAME, "isPrivate": False, "appSettings": { "culture": "ru-RU" } }
+        connection.send("CreateAndJoinGameNew", [game_settings, "https://vladimirkhil.com/Content/Packs/Random.siq", [], True])
 
-        game_settings = {
-            "humanPlayerName": user_name,
-            "networkGameName": f"{user_name}'s Game",
-            "networkGamePassword": "", "networkVoiceChat": "",
-            "isPrivate": False, "allowViewers": True,
-            "showman": {"name": user_name, "isHuman": True, "isMale": True},
-            "players": [], "viewers": [],
-            "appSettings": {
-                "timeSettings": {"timeForChoosingQuestion": 30, "timeForThinkingOnQuestion": 60, "timeForPrintingAnswer": 60, "timeForGivingACat": 30, "timeForMakingStake": 30, "timeForThinkingOnSpecial": 60, "timeOfRound": 0, "timeForChoosingFinalTheme": 60, "timeForFinalThinking": 60, "timeForShowmanDecisions": 60, "timeForRightAnswer": 5, "timeForMediaDelay": 0, "timeForBlockingButton": 5, "partialImageTime": 0, "imageTime": 10},
-                "readingSpeed": 20, "falseStart": True, "hintShowman": False,
-                "gameMode": 0, "culture": "ru-RU", "buttonPressMode": 1,
-            }
-        }
-
-        connection.send("CreateAndJoinGameNew", [game_settings, package_uri, [], True])
-
-        logging.info("Waiting for game to be created...")
-        if not game_created.wait(timeout=30):
-             logging.error("Timed out waiting for GameCreated event.")
-             return None
-
+        if not game_created_event.wait(timeout=30):
+            logging.error("Timed out waiting for game creation.")
+            return None
     finally:
         connection.stop()
-        logging.info("Connection to sionline hub stopped.")
-
+        logging.info("SIONLINE hub disconnected.")
     return game_id
 
-def join_game(server_uri, game_id, user_name):
-    """Connects to the sihost hub and joins the game to log events."""
-    parsed_uri = urlparse(server_uri)
-    sihost_url = f"wss://{parsed_uri.netloc}{parsed_uri.path}/sihost"
+def run_game_host(server_uri, game_id_to_join):
+    """Connects to 'sihost', joins as host, starts the game, and logs everything."""
+    session = requests.Session()
+    sihost_url_base = f"{server_uri.replace('https', 'wss')}/sihost"
 
-    logging.info(f"Connecting to SIHost hub at {sihost_url}")
+    connection_id = manual_negotiate(session, sihost_url_base)
+    if not connection_id: return
 
+    connection_url = f"{sihost_url_base}?id={connection_id}"
     connection = HubConnectionBuilder()\
-        .with_url(sihost_url)\
-        .with_automatic_reconnect({
-            "type": "interval", "keep_alive_interval": 10,
-            "intervals": [1, 3, 5, 10]
-        })\
+        .with_url(connection_url, options={"skip_negotiation": True})\
         .build()
 
-    connection.on("Receive", on_receive)
-    connection.on_error(lambda data: logging.error(f"SIHOST Connection error: {data}"))
+    connection.on("Receive", lambda p: (
+        logging.info(f"IN-GAME DATA: {p}"),
+        game_started_event.set() if not game_started_event.is_set() else None
+    ))
+    connection.on_error(lambda data: logging.error(f"SIHOST Error: {data.error if hasattr(data, 'error') else data}"))
 
     try:
         connection.start()
-        logging.info("Connection to sihost hub started. Joining as host...")
+        time.sleep(2)
+        logging.info("SIHOST hub connected. Joining game as host...")
+        connection.send("JoinGame", [{"gameId": game_id_to_join, "personName": USER_NAME, "isHost": True, "password": None}])
 
-        # The payload seems to be a list containing a dictionary
-        connection.send("JoinGame", [{"gameId": game_id, "personName": user_name, "isHost": True, "password": ""}])
+        time.sleep(3)
+        logging.info("Sending 'SendMessage' with 'START'...")
+        connection.send("SendMessage", ["START"])
 
-        logging.info("Successfully joined game. Now logging all events. Press Ctrl+C to exit.")
-        while True:
-            time.sleep(1)
+        if not game_started_event.wait(timeout=30):
+            logging.error("Timed out waiting for the game to start.")
+            return
 
+        logging.info("Game has started! Now logging all events. Press Ctrl+C to exit.")
+        while True: time.sleep(1)
     except KeyboardInterrupt:
-        logging.info("User interrupted. Shutting down.")
+        logging.info("User interrupted.")
     finally:
         connection.stop()
-        logging.info("Connection to sihost hub stopped.")
+        logging.info("SIHOST hub disconnected.")
 
 def main():
-    """Main function."""
-    logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+    configure_logging()
+    server_info = get_server_info()
+    if not server_info: return
 
-    server_info = get_server_info(SERVER_DISCOVERY_URI)
-    if not server_info:
-        return
+    new_game_id = create_game_and_get_id(server_info['uri'])
 
-    logging.info(f"Using server: {server_info['uri']}")
-
-    package_uri = get_random_package_uri()
-    if not package_uri:
-        return
-
-    created_game_id = create_game(server_info['uri'], package_uri, USER_NAME)
-
-    if created_game_id:
-        logging.info(f"Game successfully created with ID: {created_game_id}")
-        join_game(server_info['uri'], created_game_id, USER_NAME)
+    if new_game_id:
+        run_game_host(server_info['uri'], new_game_id)
     else:
         logging.error("Failed to create game. Halting.")
 
