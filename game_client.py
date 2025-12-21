@@ -49,7 +49,8 @@ async def create_game():
         logging.info(f"SignalR listener started on {hub_url}. Creating auto-game...")
 
         auto_game_payload = { "culture": "ru-RU" }
-        response = requests.post(f"{SERVER_API_BASE}/games/auto", json=auto_game_payload, headers={'Content-Type': 'application/json'})
+        # Use the "double api path" that is known to work
+        response = requests.post(f"https://vladimirkhil.com/sigameserver-0/api/v1/api/v1/games/auto", json=auto_game_payload, headers={'Content-Type': 'application/json'})
         response.raise_for_status()
 
         http_post_success = True
@@ -90,7 +91,7 @@ async def host_game():
         await connection.start()
         logging.info(f"Connected to {hub_url}. Joining game {game_id}...")
 
-        join_game_payload = { "GameId": game_id, "UserName": "Showman", "Role": 2, "Sex": 0, "Password": "" }
+        join_game_payload = { "GameId": game_id, "UserName": "Player1", "Role": 1, "Sex": 0, "Password": "" }
         join_result = await connection.invoke("JoinGame", [join_game_payload])
 
         if not join_result or not join_result.get("IsSuccess"):
