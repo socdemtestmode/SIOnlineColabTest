@@ -8,41 +8,22 @@ from signalrcore_async.hub_connection_builder import HubConnectionBuilder
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
+# Hardcoded server URL to bypass unreliable discovery
+SERVER_API_BASE = "https://vladimirkhil.com/sigameserver-0/api/v1"
+
 # Shared state
-server_api_base = None
 game_id = None
 game_host_uri = None
 shutdown_event = asyncio.Event()
 
-def discover_server():
-    """Discovers the main game server URI."""
-    try:
-        response = requests.get("https://vladimirkhil.com/api/si/servers")
-        response.raise_for_status()
-        servers = response.json()
-        if not servers:
-            logging.error("No game servers found.")
-            return None
-        # Find the primary game server, not the content server
-        for server in servers:
-            if "uri" in server and "sigameserver" in server["uri"]:
-                address = server["uri"]
-                logging.info(f"Discovered primary game server API base: {address}")
-                return address
-        logging.error("No primary game server ('sigameserver') found.")
-        return None
-    except requests.RequestException as e:
-        logging.error(f"Failed to discover game server: {e}")
-        return None
-
 async def create_game():
     """Creates a game and captures its ID and unique host URI."""
-    global server_api_base, game_id, game_host_uri
-    server_api_base = discover_server()
-    if not server_api_base:
+    global game_id, game_host_uri
+    if not SERVER_API_BASE:
+        logging.error("Server API base URL is not set.")
         return
 
-    hub_url = f"{server_api_base}/sionline"
+    hub_url = f"{SERVER_API_BASE}/sionline"
     connection = HubConnectionBuilder().with_url(hub_url).build()
     game_created_event = asyncio.Event()
     http_post_success = False
@@ -68,7 +49,7 @@ async def create_game():
         logging.info(f"SignalR listener started on {hub_url}. Creating auto-game...")
 
         auto_game_payload = { "culture": "ru-RU" }
-        response = requests.post(f"{server_api_base}/games/auto", json=auto_game_payload, headers={'Content-Type': 'application/json'})
+        response = requests.post(f"{SERVER_API_BASE}/games/auto", json=auto_game_payload, headers={'Content-Type': 'application/json'})
         response.raise_for_status()
 
         http_post_success = True
