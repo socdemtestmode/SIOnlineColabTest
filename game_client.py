@@ -1,38 +1,76 @@
-# To install the required libraries, run the following command:
-# pip install requests signalrcore websockets==10.4
+# ==========================================
+# 1. УСТАНОВКА БИБЛИОТЕК
+# ==========================================
+# !pip install requests signalrcore websockets==10.4 msgpack nest_asyncio
 
+# ==========================================
+# 2. ИМПОРТЫ И НАСТРОЙКА ОКРУЖЕНИЯ
+# ==========================================
 import asyncio
 import logging
 import requests
 import json
+import sys
+import nest_asyncio
+import random
+from difflib import SequenceMatcher
+from concurrent.futures import ThreadPoolExecutor
 from signalrcore.hub_connection_builder import HubConnectionBuilder
 from signalrcore.protocol.messagepack_protocol import MessagePackHubProtocol
-import sys
 
-# --- Configuration ---
+# Применяем патч для разрешения вложенных циклов событий в Colab
+nest_asyncio.apply()
+
+# --- Конфигурация ---
 SERVER_DISCOVERY_URL = "https://vladimirkhil.com/api/si/servers"
+# Для auto-игр пароль не нужен, а роль лучше ставить Player, т.к. ведущий назначается автоматом
+PLAYER_ROLE = "Player"
+PLAYER_SEX = "Male"
+SIMILARITY_THRESHOLD = 0.8 # Порог схожести для авто-проверки ответов (для ведущего)
 
-# --- Logging ---
-logging.basicConfig(level=logging.WARNING, format='%(asctime)s - %(levelname)s - %(message)s')
-_logger = logging.getLogger(__name__)
+# --- Globals ---
+pending_answer = None
+correct_answer = None
 
-# --- Game State and Display ---
+# --- Настройка расширенного логгирования ---
+log_formatter = logging.Formatter('%(asctime)s - [%(name)s] - %(levelname)s - %(message)s')
+root_logger = logging.getLogger()
+root_logger.setLevel(logging.INFO) # Устанавливаем уровень INFO для более чистого вывода
+
+if root_logger.handlers:
+    root_logger.handlers = []
+
+console_handler = logging.StreamHandler(sys.stdout)
+console_handler.setFormatter(log_formatter)
+root_logger.addHandler(console_handler)
+
+# Уменьшаем "шум" от библиотек
+logging.getLogger("urllib3").setLevel(logging.WARNING)
+logging.getLogger("signalrcore").setLevel(logging.WARNING)
+logging.getLogger("websockets").setLevel(logging.WARNING)
+
+_logger = logging.getLogger("SIGameClient")
+
+# ==========================================
+# 3. ЛОГИКА ИГРЫ И ОТОБРАЖЕНИЯ
+# ==========================================
 def print_game_state(message):
-    """Prints a formatted message to the console."""
-    print(f"[GAME] {message}")
+    print(f"\n🎮 [GAME] {message}\n")
 
-def parse_and_display(data, user_name):
-    """Parses incoming data and displays it in a human-readable format."""
+def parse_and_display(data, connection, user_name):
+    """Парсит и отображает игровые события."""
+    global pending_answer, correct_answer
+
     try:
         if not (isinstance(data, list) and len(data) > 0 and 'Text' in data[0]):
-            print_game_state(f"Received unparsed event: {json.dumps(data, indent=2)}")
             return
 
         message_text = data[0]['Text']
         sender = data[0].get('Sender', 'System')
+        is_system = data[0].get('IsSystem', False)
 
-        if not data[0].get('IsSystem', False) and sender != user_name:
-            print_game_state(f"{sender}: {message_text}")
+        if not is_system and sender != user_name:
+            print(f"💬 {sender}: {message_text}")
             return
 
         parts = message_text.split('\n')
@@ -41,167 +79,173 @@ def parse_and_display(data, user_name):
 
         if command == "REPLIC" and len(args) > 1:
             player, replica = args[0], args[1]
-            print_game_state(f"{player} says: {replica}")
+            print_game_state(f"{player} говорит: {replica}")
         elif command == "GAME":
-             print_game_state(f"--- Game: {args[0]} ---")
+             print_game_state(f"--- ИГРА: {args[0]} ---")
         elif command == "ROUND":
-            print_game_state(f"--- Round {args[0]} ---")
+            print_game_state(f"--- РАУНД {args[0]} ---")
         elif command == "ROUNDTHEMES":
             themes = ", ".join(args)
-            print_game_state(f"Round themes: {themes}")
+            print_game_state(f"Темы раунда: {themes}")
         elif command == "QUESTION":
-            print_game_state(f"Question: {args[0]}")
-        elif command == "SHOWTABLO":
-            print_game_state("--- Game Board ---")
-        elif command == "PLAYER":
-            print_game_state(f"Player update: {', '.join(args)}")
-        else:
-            print_game_state(f"Received command: {command} | Args: {args}")
+            print_game_state(f"Вопрос: {args[0]}")
+        elif command == "SUMS":
+             print_game_state(f"Суммы: {args}")
+        elif command == "ATOM" and "Type=Answer" in message_text:
+            for part in parts:
+                if part.startswith("Text="):
+                    pending_answer = part[len("Text="):]
+                    print_game_state(f"Ответ игрока: {pending_answer}")
+                    break
+        elif command == "RIGHTANSWER":
+            correct_answer = args[0]
+            print_game_state(f"Правильный ответ: {correct_answer}")
 
     except Exception as e:
-        _logger.error(f"Error parsing received data: {e}. Data: {data}")
+        _logger.error(f"Error parsing received data: {e}", exc_info=True)
 
-# --- Interactive Input ---
+# ==========================================
+# 4. ВЗАИМОДЕЙСТВИЕ (INPUT / SEND)
+# ==========================================
 async def input_loop(connection, user_name):
-    """Handles user input and sends messages to the server."""
     loop = asyncio.get_event_loop()
+    print("\n✅ Ввод активирован. Введите '/ready' для старта, '/exit' для выхода, или сообщение для чата.")
     while True:
-        message = await loop.run_in_executor(None, sys.stdin.readline)
-        message = message.strip()
-        if not message:
-            continue
-
-        if message.startswith('/'):
-            send_action(connection, message[1:], user_name)
-        else:
-            say(connection, message, user_name)
+        try:
+            message = await loop.run_in_executor(None, input, "Ваш ввод > ")
+            message = message.strip()
+            if not message: continue
+            if message == '/exit': break
+            if message.startswith('/'): send_action(connection, message[1:], user_name)
+            else: say(connection, message, user_name)
+        except (EOFError, KeyboardInterrupt): break
+        except Exception as e: _logger.error(f"Input error: {e}")
 
 def say(connection, message, user_name):
-    """Sends a chat message to the server."""
-    print(f"[YOU] {message}")
-    try:
-        connection.send("SendMessage", [{"Text": message, "IsSystem": False, "Sender": user_name, "Receiver": "*"}])
-    except Exception as e:
-        _logger.error(f"Error sending chat message: {e}")
+    payload = [{"Text": message, "IsSystem": False, "Sender": user_name, "Receiver": "*"}]
+    try: connection.send("SendMessage", payload)
+    except Exception as e: _logger.error(f"Error sending chat message: {e}")
 
 def send_action(connection, action, user_name):
-    """Sends a game action (system message) to the server."""
-    print(f"[ACTION] /{action}")
-    try:
-        connection.send("SendMessage", [{"Text": action, "IsSystem": True, "Sender": user_name, "Receiver": "@"}])
-    except Exception as e:
-        _logger.error(f"Error sending action: {e}")
+    payload = [{"Text": action, "IsSystem": True, "Sender": user_name, "Receiver": "@"}]
+    try: connection.send("SendMessage", payload)
+    except Exception as e: _logger.error(f"Error sending action: {e}")
 
-# --- Main Logic ---
+# ==========================================
+# 5. ОСНОВНАЯ ФУНКЦИЯ
+# ==========================================
 async def main():
-    """Main function to run the SIGame console client."""
-    print("--- SIGame Console Client ---")
-    user_name = input("Enter your name: ")
+    print("--- SIGame Console Client (Colab Version) ---")
 
-    role_choice = input("Select role (1: Player, 2: Showman) [1]: ")
-    player_role = "Showman" if role_choice == "2" else "Player"
+    rand_num = random.randint(1, 99)
+    user_name = f"ColabPlayer{rand_num:02d}"
+    _logger.info(f"Using player name: {user_name}")
 
-    sex_choice = input("Select sex (1: Male, 2: Female) [1]: ")
-    player_sex = "Female" if sex_choice == "2" else "Male"
-
-    print("Discovering game server...")
+    print("Поиск серверов...")
     try:
         response = requests.get(SERVER_DISCOVERY_URL)
         response.raise_for_status()
         servers = response.json()
         if not servers:
-            print("Server discovery failed: No servers found.")
+            _logger.error("No servers found.")
             return
-        api_server_uri = servers[0].get("uri")
-        proxy_uri = servers[0].get("proxyUri")
+        server_obj = servers[0]
+        api_server_uri = server_obj.get("uri")
+        proxy_uri = server_obj.get("proxyUri")
+        _logger.info(f"Selected Server URI: {api_server_uri}, Proxy: {proxy_uri}")
         if not api_server_uri or not proxy_uri:
-             print("Server discovery failed: 'uri' or 'proxyUri' not found in response.")
+             _logger.error("Invalid server data.")
              return
-        print(f"Found server: {api_server_uri}")
-
-    except requests.exceptions.RequestException as e:
-        print(f"Server discovery failed: {e}")
+    except Exception as e:
+        _logger.error(f"Discovery failed: {e}")
         return
 
+    # Создание автоматической игры
     try:
         create_game_url = f"{api_server_uri}/api/v1/games/auto"
-        print("Creating a new game...")
+        _logger.info(f"Creating auto game at {create_game_url}")
 
-        game_request_payload = {"culture": "en-US"}
-        create_response = requests.post(create_game_url, json=game_request_payload)
+        create_response = requests.post(create_game_url, json={"culture": "ru-RU"})
         create_response.raise_for_status()
-        response_data = create_response.json()
 
+        response_data = create_response.json()
         if not response_data.get('isSuccess'):
-            print(f"Game creation failed. Response: {response_data}")
+            _logger.error(f"Game creation failed: {response_data}")
             return
 
         game_id = response_data.get('gameId')
-        if not game_id:
-            print(f"Failed to get gameId from POST response. Response: {response_data}")
-            return
+        _logger.info(f"Game created successfully. ID: {game_id}")
 
-        print(f"Game created successfully. Game ID: {game_id}")
+        game_link = f"https://sigame.vladimirkhil.com/?g={game_id}"
+        print(f"\n--- Game Link ---\n{game_link}\n-----------------\n")
 
-    except requests.exceptions.RequestException as e:
-        print(f"Failed to create game: {e}")
+    except Exception as e:
+        _logger.error(f"Failed to create game: {e}")
         return
 
+    # Подключение к SignalR
     sihost_hub_url = f"{proxy_uri}/sihost"
-    print(f"Connecting to game hub at {sihost_hub_url}...")
+    _logger.info(f"Connecting to Hub: {sihost_hub_url}")
 
-    connection_ready = asyncio.Event()
     sihost_connection = HubConnectionBuilder()\
         .with_url(sihost_hub_url)\
         .with_hub_protocol(MessagePackHubProtocol())\
         .configure_logging(logging.WARNING)\
-        .with_automatic_reconnect({"type": "interval", "keep_alive_interval": 10, "intervals": [1, 3, 5, 10, 15, 30]})\
+        .with_automatic_reconnect({"type": "interval", "keep_alive_interval": 10, "intervals": [1, 3, 5]})\
         .build()
 
-    sihost_connection.on_open(connection_ready.set)
-    sihost_connection.on("Receive", lambda data: parse_and_display(data, user_name))
-
-    sihost_connection.start()
-    await connection_ready.wait()
-    print("Connected to game hub.")
+    sihost_connection.on("Receive", lambda data: parse_and_display(data, sihost_connection, user_name))
 
     try:
-        print(f"Joining game {game_id} as '{user_name}'...")
-        join_payload = [{"GameId": game_id, "UserName": user_name, "Role": player_role, "Sex": player_sex}]
+        sihost_connection.start()
+        await asyncio.sleep(2)
+        _logger.info("SignalR Connection established.")
+    except Exception as e:
+        _logger.error(f"SignalR Connection failed: {e}")
+        return
 
-        join_event = asyncio.Event()
-        join_response_data = {}
+    # Вход в игру
+    try:
+        _logger.info(f"Joining game {game_id} as {PLAYER_ROLE}...")
+        join_payload = {"GameId": game_id, "UserName": user_name, "Role": PLAYER_ROLE, "Sex": PLAYER_SEX}
 
-        def join_game_callback(message):
-            if hasattr(message, 'error') and message.error:
-                _logger.error(f"Error joining game: {message.error}")
-            elif hasattr(message, 'result') and message.result:
-                join_response_data.update(message.result)
-            join_event.set()
+        join_future = asyncio.Future()
+        def join_callback(message):
+            try:
+                if isinstance(message, list) and message and isinstance(message[0], dict):
+                    msg_dict = message[0]
+                    if not msg_dict.get("isSuccess"):
+                        error_msg = msg_dict.get('message', 'No error message provided')
+                        join_future.set_exception(Exception(f"Join failed: {error_msg}"))
+                    else:
+                        join_future.set_result(message)
+                else:
+                     join_future.set_result(message)
+            except Exception as e:
+                join_future.set_exception(e)
 
-        sihost_connection.send("JoinGame", join_payload, join_game_callback)
-        await asyncio.wait_for(join_event.wait(), timeout=20)
+        sihost_connection.send("JoinGame", [join_payload], join_callback)
 
-        if not join_response_data.get("IsSuccess"):
-             print(f"Failed to join game: {join_response_data.get('ErrorType')} - {join_response_data.get('Message')}")
-             return
-
-        print("\nSuccessfully joined game!")
-        print("Type /ready to start the game.")
-        print("Type any other text to chat.")
-        print("Press Ctrl+C to exit.\n")
-
-        input_task = asyncio.create_task(input_loop(sihost_connection, user_name))
-        await input_task
+        await asyncio.wait_for(join_future, timeout=10)
+        _logger.info("Successfully joined game.")
+        await input_loop(sihost_connection, user_name)
 
     except Exception as e:
-        print(f"\nAn error occurred during the game session: {e}")
+        _logger.error(f"Session error: {e}", exc_info=True)
     finally:
+        _logger.info("Stopping connection...")
         sihost_connection.stop()
-        print("\nDisconnected from game hub.")
+        print("Disconnected.")
 
+# ==========================================
+# 6. ЗАПУСК
+# ==========================================
 if __name__ == "__main__":
     try:
-        asyncio.run(main())
+        loop = asyncio.get_event_loop()
+        if loop.is_running():
+            task = loop.create_task(main())
+        else:
+            asyncio.run(main())
     except KeyboardInterrupt:
-        print("\nClient stopped by user.")
+        print("\nInterrupted by user.")
